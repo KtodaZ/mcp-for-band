@@ -8,6 +8,7 @@ import { extractPosts, liveNotices } from "./sync";
 import * as store from "./store";
 import * as media from "./media";
 import { TIME_ZONE } from "./config";
+import { snippetFields } from "./snippet";
 
 type Target =
   | { kind: "post"; bandNo: number; postNo: number }
@@ -75,8 +76,10 @@ function cacheFrom(json: unknown, bandNo: number) {
 export function registerExecutors() {
   registerExecutor("post", async (_row, p) => {
     const up = await media.upload(bandUrl.band(p.bandNo), p.media ?? []);
+    const fields = media.postFields(withMentions(p.text ?? "", p.mentions), up);
+    const preview = await snippetFields(p.text ?? "", fields.content);
     const json = await call("v2.0.2/create_post", {
-      band_no: p.bandNo, ...media.postFields(withMentions(p.text ?? "", p.mentions), up), set_band_notice: false, set_major_band_notice: false,
+      band_no: p.bandNo, ...fields, ...preview, set_band_notice: false, set_major_band_notice: false,
       set_linked_band_notice: "", copiable_state: "", should_disable_comment: false, band_notice_unset_at: "", purpose: "create",
     }, "POST");
     const item = cacheFrom(json, p.bandNo);
@@ -95,7 +98,7 @@ export function registerExecutors() {
     }
     // The edit request resends attachments; until that's mapped, don't risk dropping them.
     const att = post.attachment ?? {};
-    if (Number(post.photo_count ?? 0) || Number(post.video_count ?? 0) || Object.values(att).some((v) => v && typeof v === "object" && Object.keys(v).length)) {
+    if (Number(post.photo_count ?? 0) || Number(post.video_count ?? 0) || Object.entries(att).some(([key, v]) => key !== "snippet" && v && typeof v === "object" && Object.keys(v).length)) {
       throw new BandError("unsupported", "This post has attachments, which edits can't keep yet. Edit it in BAND");
     }
     const notice = (await liveNotices(t.bandNo)).find((n) => n.id === p.target);
@@ -104,8 +107,9 @@ export function registerExecutors() {
     if (notice?.major || (post.band_notice_unset_at && post.band_notice_unset_at !== "")) {
       throw new BandError("unsupported", "This post is a major or timed notice, which edits can't keep yet. Edit it in BAND");
     }
+    const preview = await snippetFields(p.text ?? "", withMentions(p.text ?? "", p.mentions), att.snippet);
     const json = await call("v2.0.2/update_post", {
-      band_no: t.bandNo, post_no: t.postNo, content: withMentions(p.text ?? "", p.mentions), set_linked_band_notice: "",
+      band_no: t.bandNo, post_no: t.postNo, ...preview, set_linked_band_notice: "",
       copiable_state: post.copiable_state ?? "unassigned", should_disable_comment: post.should_disable_comment === true,
       notice_state: isNotice ? "notice" : "off", band_notice_unset_at: "",
     }, "POST");

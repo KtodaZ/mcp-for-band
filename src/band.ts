@@ -198,7 +198,8 @@ export function call(endpoint: string, data: Record<string, unknown> = {}, metho
 
 async function callNow(endpoint: string, data: Record<string, unknown>, method: "GET" | "POST"): Promise<any> {
   const page = await clientPage();
-  const url = `https://api.band.us/${endpoint.replace(/^\//, "")}`;
+  const origin = endpoint === "v2/snippet/get" ? "https://up.band.us" : "https://api.band.us";
+  const url = `${origin}/${endpoint.replace(/^\//, "")}`;
   // A send that never answers (dropped connection, sleep) would hold up every later call. It throws a
   // plain Error, not a BandError, so a write that timed out is marked unknown, never retried.
   const out = await page.evaluate(`new Promise((resolve) => {
