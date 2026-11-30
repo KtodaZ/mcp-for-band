@@ -11,6 +11,7 @@ import path from "node:path";
 import type { Page } from "playwright-core";
 import { bandTab } from "./chrome";
 import { DATA_DIR } from "./config";
+import { persistBandCookies } from "./cookies";
 
 export class BandError extends Error {
   constructor(public readonly kind: "auth" | "network" | "shape" | "rate_limited" | "unsupported", message: string) {
@@ -40,16 +41,19 @@ function serial<T>(fn: () => Promise<T>): Promise<T> {
 export async function ensureSession(page?: Page): Promise<Page> {
   const p = page ?? (await bandTab());
   const onBand = p.url().startsWith(ORIGIN);
+  let renewed = false;
   if (!onBand || Date.now() - lastRenewal > 4 * 60_000) {
     await p.goto(`${ORIGIN}/`, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => undefined);
     for (let i = 0; i < 30 && /auth\.band\.us\/(refresh|.*callback)/.test(p.url()); i++) await p.waitForTimeout(300);
     await p.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => undefined);
     lastRenewal = Date.now();
+    renewed = true;
   }
   // Signed out, BAND sends www.band.us/ to its sign-in pages or to the /about/intro landing page.
   if (SIGNED_OUT.test(p.url())) {
     throw new BandError("auth", "BAND sign-in needed. Call the sign_in tool, which opens BAND's sign-in window for the user.");
   }
+  if (renewed) await persistBandCookies(p.context()).catch(() => undefined);
   return p;
 }
 

@@ -7,6 +7,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { CDP_PORT, CHROME_PATHS, PROFILE_DIR, ensureDataDir, loadSettings } from "./config";
+import { persistBandCookies } from "./cookies";
 
 const CDP = `http://127.0.0.1:${CDP_PORT}`;
 
@@ -247,13 +248,19 @@ export async function signIn(timeoutMs = 10 * 60_000): Promise<boolean> {
   try {
     await page.goto("https://www.band.us/home");
     await page.waitForTimeout(1500);
-    if (await signedIn()) return true;
+    if (await signedIn()) {
+      await persistBandCookies(page.context()).catch(() => undefined);
+      return true;
+    }
     await setWindow(page, { windowState: "normal" });
     await page.bringToFront();
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       await page.waitForTimeout(2000);
-      if (await signedIn()) return true;
+      if (await signedIn()) {
+        await persistBandCookies(page.context()).catch(() => undefined);
+        return true;
+      }
     }
     return false;
   } catch (e) {
