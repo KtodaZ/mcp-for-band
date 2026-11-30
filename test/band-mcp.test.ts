@@ -256,7 +256,7 @@ describe("live queries and on-demand fetch", () => {
               content: "Full post body",
               created_at: Date.parse("2025-12-14T21:00:00Z"),
               comment_count: 0,
-              photos: [{ url: "https://coresos-phinf.pstatic.net/p500.jpg" }],
+              attachment: { photo: { p1: { photo_url: "https://coresos-phinf.pstatic.net/p500.jpg" } } },
             },
           },
         };

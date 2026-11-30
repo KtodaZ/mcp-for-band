@@ -29,9 +29,12 @@ export function toIso(v: unknown): string | undefined {
 
 const text = (v: unknown) => (typeof v === "string" ? v : "");
 const authorOf = (o: J) => (isObj(o.author) ? { name: String(o.author.name ?? "Unknown"), key: (o.author.member_key ?? o.author.user_key ?? o.author.user_no ?? null) as string | null } : { name: null, key: null });
-const photos = (o: J) => (Array.isArray(o.photos) ? o.photos.length : isObj(o.photo) ? 1 : 0);
-const photoUrls = (o: J): string[] => [...(Array.isArray(o.photos) ? o.photos : []), ...(isObj(o.photo) ? [o.photo] : [])].map((x: J) => x?.url).filter((u: unknown): u is string => typeof u === "string");
-const videos = (o: J) => (isObj(o.video) ? 1 : Array.isArray(o.videos) ? o.videos.length : 0);
+const attPhotos = (o: J): J[] => (isObj(o.attachment) && isObj(o.attachment.photo) ? Object.values(o.attachment.photo).filter(isObj) : []);
+const attVideos = (o: J): J[] => (isObj(o.attachment) && isObj(o.attachment.video) ? Object.values(o.attachment.video).filter(isObj) : []);
+const photos = (o: J) => (Array.isArray(o.photos) ? o.photos.length : isObj(o.photo) ? 1 : attPhotos(o).length);
+const photoUrls = (o: J): string[] => [...(Array.isArray(o.photos) ? o.photos : []), ...(isObj(o.photo) ? [o.photo] : []), ...attPhotos(o)]
+  .map((x: J) => x?.url ?? x?.photo_url).filter((u: unknown): u is string => typeof u === "string");
+const videos = (o: J) => (isObj(o.video) ? 1 : Array.isArray(o.videos) ? o.videos.length : attVideos(o).length);
 
 export function extractBands(json: unknown) {
   const out = new Map<number, { bandNo: number; name: string; memberCount?: number; role?: string; raw: unknown }>();
