@@ -5,6 +5,11 @@ import path from "node:path";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
 const mockCall = vi.fn();
+const mockDownload = vi.fn();
+vi.mock("../src/chrome", async (orig) => {
+  const actual = await orig<typeof import("../src/chrome")>();
+  return { ...actual, context: async () => ({ request: { get: mockDownload } }) };
+});
 vi.mock("../src/band", async (orig) => {
   const actual = await orig<typeof import("../src/band")>();
   return { ...actual, call: (...args: any[]) => mockCall(...args) };
@@ -59,6 +64,35 @@ describe("extractors", () => {
     expect(sync.extractMembers({ result_data: { members: [{ user_no: 42, name: "Quokka" }] } })).toEqual([{ key: "42", name: "Quokka", role: undefined }]);
 
     expect(sync.extractBands({ result_data: { bands: [{ band_no: 222, name: "Pine Hollow Test", member_count: 40 }] } })).toEqual([expect.objectContaining({ bandNo: 222, memberCount: 40 })]);
+  });
+});
+
+describe("media downloads", () => {
+  it.each(["post", "event"])("downloads live-fetched %s photos and cached string URLs over HTTPS", async (kind) => {
+    const urls = Array.from({ length: 16 }, (_, i) => `http://sos.campmobile.net/photo-${i}.jpg`);
+    const id = kind === "post" ? `post:${333}:846` : `event:${333}:4/846/1`;
+    mockCall.mockImplementation(async () => ({ result_data: kind === "post"
+      ? { post: { post_no: 846, content: "Photo collection", photos: urls } }
+      : { schedule_id: "4/846/1", name: "Photo collection", start_at: 1763900000000, photos: urls } }));
+    const bytes = Buffer.from([0xff, 0xd8, 0xff]);
+    mockDownload.mockReset();
+    mockDownload.mockImplementation(async () => ({
+      ok: () => true, headers: () => ({ "content-type": "image/jpeg", "content-length": String(bytes.length) }),
+      body: async () => bytes, dispose: async () => {},
+    }));
+    const item: any = await tools.callTool("get_item", { id }, { canWrite: false });
+    expect(item.raw.photos).toEqual(urls);
+    const result: any = await tools.callTool("get_media", { id }, { canWrite: false });
+    expect(result.files).toHaveLength(16);
+    for (const [i, file] of result.files.entries()) {
+      expect(fs.readFileSync(file)).toEqual(bytes);
+      expect(mockDownload).toHaveBeenNthCalledWith(i + 1, urls[i]!.replace("http:", "https:"), { maxRedirects: 0, timeout: 60_000 });
+    }
+  });
+
+  it("preserves photo strings alongside attachment photo objects", () => {
+    const post = sync.extractPosts({ post_no: 847, content: "Photo collection", photos: ["http://sos.campmobile.net/a.jpg"], attachment: { photo: { p1: { photo_url: "https://coresos-phinf.pstatic.net/b.jpg" } } } }, 333)[0]!;
+    expect((post.raw as any).photos).toEqual(["http://sos.campmobile.net/a.jpg", "https://coresos-phinf.pstatic.net/b.jpg"]);
   });
 });
 

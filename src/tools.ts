@@ -237,9 +237,9 @@ export const TOOLS: Tool[] = [
       const ctx = await context();
       const files: string[] = [];
       for (const [i, u] of urls.entries()) {
-        // BAND's own image hosts only, over HTTPS, no redirects, images up to 50 MB.
-        if (!/^https:\/\/[\w.-]+\.(band\.us|pstatic\.net|naver\.net|campmobile\.net)\//.test(u)) continue;
-        const res = await ctx.request.get(u, { maxRedirects: 0, timeout: 60_000 });
+        // Upgrade legacy HTTP photo URLs; only BAND image hosts, no redirects, up to 50 MB.
+        if (!/^https?:\/\/[\w.-]+\.(band\.us|pstatic\.net|naver\.net|campmobile\.net)\//.test(u)) continue;
+        const res = await ctx.request.get(u.replace(/^http:/, "https:"), { maxRedirects: 0, timeout: 60_000 });
         const type = res.headers()["content-type"] ?? "";
         // Playwright buffers the whole response, so also require a declared size and check the bytes.
         const max = 50 * 1024 ** 2, declared = Number(res.headers()["content-length"]);

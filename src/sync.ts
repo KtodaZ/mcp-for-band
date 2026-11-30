@@ -33,7 +33,7 @@ const attPhotos = (o: J): J[] => (isObj(o.attachment) && isObj(o.attachment.phot
 const attVideos = (o: J): J[] => (isObj(o.attachment) && isObj(o.attachment.video) ? Object.values(o.attachment.video).filter(isObj) : []);
 const photos = (o: J) => (Array.isArray(o.photos) ? o.photos.length : isObj(o.photo) ? 1 : attPhotos(o).length);
 const photoUrls = (o: J): string[] => [...(Array.isArray(o.photos) ? o.photos : []), ...(isObj(o.photo) ? [o.photo] : []), ...attPhotos(o)]
-  .map((x: J) => x?.url ?? x?.photo_url).filter((u: unknown): u is string => typeof u === "string");
+  .map((x: unknown) => typeof x === "string" ? x : isObj(x) ? x.url ?? x.photo_url : undefined).filter((u: unknown): u is string => typeof u === "string");
 const videos = (o: J) => (isObj(o.video) ? 1 : Array.isArray(o.videos) ? o.videos.length : attVideos(o).length);
 
 export function extractBands(json: unknown) {
