@@ -229,6 +229,6 @@ export const bandUrl = {
   events: (no: number, month: string) => `${ORIGIN}/band/${no}/event?currentDate=${month}`,
   event: (no: number, scheduleId: string) => `${ORIGIN}/band/${no}/schedule/${encodeURIComponent(scheduleId)}`,
   members: (no: number) => `${ORIGIN}/band/${no}/member`,
-  search: (no: number, q: string) => `${ORIGIN}/band/${no}/search?keyword=${encodeURIComponent(q)}`,
+  search: (no: number, q: string) => `${ORIGIN}/band/${no}/board/search/${encodeURIComponent(q)}`,
   chats: () => `${ORIGIN}/chat`,
 };

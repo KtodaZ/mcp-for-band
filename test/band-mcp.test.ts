@@ -4,6 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
+const mockCall = vi.fn();
+vi.mock("../src/band", async (orig) => {
+  const actual = await orig<typeof import("../src/band")>();
+  return { ...actual, call: (...args: any[]) => mockCall(...args) };
+});
+
 // Edits and deletes read the post live from BAND. Here "BAND" is the test cache.
 vi.mock("../src/executors", async (orig) => {
   const actual = await orig<typeof import("../src/executors")>();
@@ -124,6 +130,176 @@ describe("cache and search", () => {
   it("marks items BAND stopped returning as deleted", () => {
     expect(store.markMissingDeleted(BAND, "post", null, [])).toBe(1);
     expect(store.search({ query: "big huddle" })).toHaveLength(0);
+  });
+});
+
+describe("live queries and on-demand fetch", () => {
+  it("runs live search for a specific band and across all bands", async () => {
+    mockCall.mockReset();
+    mockCall.mockImplementation(async (endpoint: string, params: Record<string, any>) => {
+      if (endpoint === "v2.0.0/search_posts") {
+        expect(params.band_no).toBe(BAND);
+        expect(params.query).toBe("lantern");
+        expect(params.from).toBe(String(Date.parse("2025-12-01T08:00:00.000Z")));
+        return {
+          result_code: 1,
+          result_data: {
+            post_total: 1,
+            comment_total: 1,
+            paging: { next_params: null },
+            items: [{
+              post_no: 42,
+              band: { band_no: BAND, name: "Test Region" },
+              author: { name: "Quokka" },
+              content: "Bring a <em>lantern</em> to the trail walk",
+              created_at: Date.parse("2025-12-12T18:00:00Z"),
+              photo_count: 3,
+              video_count: 1,
+              comment_count: 2,
+              searched_comments: [{ comment_id: 9, body: "Extra <em>lantern</em> here", author: { name: "Marmot" }, created_at: Date.parse("2025-12-12T19:00:00Z") }],
+            }],
+          },
+        };
+      }
+      if (endpoint === "v2.0.1/search_my_bands_for_posts") {
+        return {
+          result_code: 1,
+          result_data: {
+            total: 1,
+            paging: { next_params: null },
+            items: [{
+              post_no: 77,
+              band: { band_no: 222, name: "Pine Hollow Test" },
+              author: { name: "Yodel" },
+              content: "Lantern stroll photos",
+              created_at: Date.parse("2025-12-15T18:00:00Z"),
+              photo_count: 5,
+            }],
+          },
+        };
+      }
+      if (endpoint === "v2.2.1/search_my_bands_for_comments") {
+        return {
+          result_code: 1,
+          result_data: {
+            total: 1,
+            paging: { next_params: null },
+            items: [{
+              comment_id: 3,
+              content_type: "post_comment",
+              post_no: 77,
+              band: { band_no: 222, name: "Pine Hollow Test" },
+              author: { name: "Comet" },
+              content: "Great lantern walk!",
+              created_at: Date.parse("2025-12-15T19:00:00Z"),
+            }],
+          },
+        };
+      }
+      throw new Error(`Unexpected call: ${endpoint}`);
+    });
+
+    const single: any = await tools.callTool("search", { query: "lantern", bands: [BAND], from: "2025-12-01", to: "2025-12-31", live: true }, { canWrite: false });
+    expect(single.live).toBe(true);
+    expect(single.results).toHaveLength(1);
+    expect(single.results[0]).toMatchObject({ id: `post:${BAND}:42`, photos: 3, videos: 1, text: "Bring a lantern to the trail walk" });
+    expect(single.results[0].matchedComments).toHaveLength(1);
+    expect(single.results[0].matchedComments[0].text).toBe("Extra lantern here");
+
+    const all: any = await tools.callTool("search", { query: "lantern", live: true }, { canWrite: false });
+    expect(all.live).toBe(true);
+    expect(all.results.map((r: any) => r.id)).toEqual(["post_comment:222:77:3", "post:222:77"]);
+    expect(all.results[0].parentId).toBe("post:222:77");
+
+    await expect(tools.callTool("search", { live: true }, { canWrite: false })).rejects.toThrow(/requires a query/);
+  });
+
+  it("lists events live without crawling comments, then fetches comments on demand in get_item", async () => {
+    mockCall.mockReset();
+    const calls: string[] = [];
+    mockCall.mockImplementation(async (endpoint: string, params: Record<string, any>) => {
+      calls.push(endpoint);
+      if (endpoint === "v1.6.0/get_schedules") {
+        return {
+          result_code: 1,
+          result_data: {
+            paging: { next_params: null },
+            items: [
+              { schedule_id: `4/${BAND}/100/20251214`, name: "Winter Lantern Walk", description: "Family walk", start_at: Date.parse("2025-12-14T18:00:00Z"), end_at: Date.parse("2025-12-14T20:00:00Z"), location: { name: "Cedar Park" }, comment_count: 2 },
+              { schedule_id: `4/${BAND}/101/20251220`, name: "Saturday Bootcamp", description: "Regular beatdown", start_at: Date.parse("2025-12-20T15:00:00Z"), comment_count: 5 },
+            ],
+          },
+        };
+      }
+      if (endpoint === "v1.6.0/get_schedule") {
+        expect(params.schedule_id).toBe(`4/${BAND}/100/20251214`);
+        return {
+          result_code: 1,
+          result_data: {
+            schedule_id: `4/${BAND}/100/20251214`,
+            name: "Winter Lantern Walk",
+            description: "Family walk",
+            start_at: Date.parse("2025-12-14T18:00:00Z"),
+            comment_count: 1,
+            photos: [{ url: "https://coresos-phinf.pstatic.net/event.jpg" }],
+          },
+        };
+      }
+      if (endpoint === "v2.0.0/get_post") {
+        return {
+          result_code: 1,
+          result_data: {
+            post: {
+              post_no: 500,
+              band_no: BAND,
+              author: { name: "Quokka" },
+              content: "Full post body",
+              created_at: Date.parse("2025-12-14T21:00:00Z"),
+              comment_count: 0,
+              photos: [{ url: "https://coresos-phinf.pstatic.net/p500.jpg" }],
+            },
+          },
+        };
+      }
+      if (endpoint === "v2.3.0/get_comments") {
+        return {
+          result_code: 1,
+          result_data: {
+            total: 1,
+            paging: { previous_params: null },
+            items: [{ comment_id: 11, body: "Photos from the walk!", author: { name: "Marmot" }, created_at: Date.parse("2025-12-14T21:30:00Z"), photos: [{ url: "https://coresos-phinf.pstatic.net/c11.jpg" }] }],
+          },
+        };
+      }
+      throw new Error(`Unexpected call: ${endpoint}`);
+    });
+
+    const listed: any = await tools.callTool("list_events", { band: BAND, from: "2025-12-01", to: "2025-12-31", query: "lantern" }, { canWrite: false });
+    expect(listed.live).toBe(true);
+    expect(listed.events).toHaveLength(1);
+    expect(listed.events[0]).toMatchObject({ id: `event:${BAND}:4/${BAND}/100/20251214`, title: "Winter Lantern Walk", location: "Cedar Park", commentCount: 2 });
+    // list_events did NOT crawl event comments
+    expect(calls).toEqual(["v1.6.0/get_schedules"]);
+
+    // Cached list_events works offline with live: false
+    const cached: any = await tools.callTool("list_events", { band: BAND, from: "2025-12-01", to: "2025-12-31", live: false }, { canWrite: false });
+    expect(cached.live).toBe(false);
+    expect(cached.events).toHaveLength(2);
+    expect(calls).toEqual(["v1.6.0/get_schedules"]);
+
+    // get_item auto-fetches missing comments for the event
+    const ev: any = await tools.callTool("get_item", { id: `event:${BAND}:4/${BAND}/100/20251214` }, { canWrite: false });
+    expect(ev.comments).toHaveLength(1);
+    expect(ev.comments[0].text).toBe("Photos from the walk!");
+    expect(ev.raw.photos).toEqual(["https://coresos-phinf.pstatic.net/event.jpg"]);
+
+    // get_item auto-fetches an uncached post
+    const post: any = await tools.callTool("get_item", { id: `post:${BAND}:500` }, { canWrite: false });
+    expect(post.text).toBe("Full post body");
+    expect(post.raw.photos).toEqual(["https://coresos-phinf.pstatic.net/p500.jpg"]);
+
+    // live: false refuses uncached items
+    await expect(tools.callTool("get_item", { id: `post:${BAND}:999`, live: false }, { canWrite: false })).rejects.toThrow(/Not cached/);
   });
 });
 

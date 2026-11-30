@@ -4,7 +4,7 @@ mcp-for-band is an unofficial [MCP](https://modelcontextprotocol.io) server for 
 
 ## What it does
 
-- **Local cache reads.** The server syncs posts, comments, events, event comments, and members into SQLite and searches across bands with `sync`, `search`, `list_posts`, `get_item`, `get_notices`, `find_member`, and `get_media`.
+- **Cache and live reads.** The server syncs posts, comments, events, event comments, and members into SQLite (`sync`) and also supports fast live one-off queries without syncing first: `search` (pass `live: true` for BAND's live search across one or all bands), `list_events` (fast calendar range listing without crawling comments), `get_item` (auto-fetches uncached posts, events, and comments on demand), `list_posts`, `get_notices`, `find_member`, and `get_media`.
 - **Approved writes.** Create posts, comments, replies, mentions, photos, videos, post edits, notices, and, when enabled, deletes. A `prepare_*` tool returns a preview, and the server sends nothing to BAND until you approve it, either in your client's prompt or by saying yes in chat. For bulk posts or comments, one yes approves the whole batch, up to 50. The server binds each approval to the text, target, and each file's SHA-256.
 - **Optional plugins.** Turn on extra tool sets for a kind of band in `settings.json`. Each plugin is one folder; see [docs/plugins.md](docs/plugins.md) for the list and how to write one.
 
@@ -23,7 +23,7 @@ BAND has an [official Open API](https://developers.band.us/develop/guide/api), b
 | Mentions | No | Yes |
 | Notices | No | Read, add, remove |
 | Members | No | Yes |
-| Search across bands | No | Yes, from the local cache |
+| Search across bands | No | Yes, local cache or live |
 
 The Open API also needs an app registered with BAND and approved. The author applied and never heard back. mcp-for-band works with what you can already do in BAND's web app, as you, with nothing to apply for.
 

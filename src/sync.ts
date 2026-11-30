@@ -54,7 +54,9 @@ export function extractPosts(json: unknown, bandNo: number): Item[] {
       out.set(id, {
         id, kind: "post", bandNo: band, author: a.name, authorKey: a.key, body: text(o.content ?? o.body),
         createdAt: toIso(o.created_at) ?? new Date(0).toISOString(), url: bandUrl.post(band, postNo),
-        photoCount: photos(o), videoCount: videos(o), deleted: o.is_deleted === true,
+        photoCount: Math.max(photos(o), Number(o.photo_count ?? 0) || 0),
+        videoCount: Math.max(videos(o), Number(o.video_count ?? 0) || 0),
+        deleted: o.is_deleted === true,
         raw: { photos: photoUrls(o), comment_count: o.comment_count, emotion_count: o.emotion_count, read_count: o.read_count ?? o.post_read_count, is_notice: o.is_notice ?? o.notice, updated_at: o.updated_at },
       });
     }
@@ -97,7 +99,9 @@ export function extractEvents(json: unknown, bandNo: number): Item[] {
     out.set(id, {
       id, kind: "event", bandNo: band, title: o.name, body: [text(o.description), loc && `Location: ${loc}`].filter(Boolean).join("\n"),
       createdAt: toIso(o.start_at)!, url: bandUrl.event(band, o.schedule_id), deleted: o.is_delete === true,
-      raw: { schedule_id: o.schedule_id, start_at: toIso(o.start_at), end_at: toIso(o.end_at), location: loc || null, comment_count: o.comment_count, rsvp: o.rsvp ?? o.rsvp_count ?? null },
+      photoCount: Math.max(photos(o), Number(o.photo_count ?? 0) || 0),
+      videoCount: Math.max(videos(o), Number(o.video_count ?? 0) || 0),
+      raw: { schedule_id: o.schedule_id, start_at: toIso(o.start_at), end_at: toIso(o.end_at), location: loc || null, comment_count: o.comment_count, rsvp: o.rsvp ?? o.rsvp_count ?? null, photos: photoUrls(o) },
     });
   });
   return [...out.values()];
@@ -202,8 +206,7 @@ export async function syncComments(bandNo: number, parent: Item, contentKey: J, 
   return { count: rows.length, complete: top.done && (top.total === null || rows.length >= top.total) };
 }
 
-/** Events between two dates (YYYY-MM-DD), with all comments of events that have any. */
-export async function syncEvents(bandNo: number, from: string, to: string, opts: { comments?: boolean } = {}) {
+async function readSchedules(bandNo: number, from: string, to: string) {
   const events = new Map<string, Item>();
   let params: Record<string, unknown> | null = { band_no: bandNo, start_at: ymd(from), future_end_at: ymd(to), calendars: "null" };
   for (let i = 0; params && i < 50; i++) {
@@ -212,7 +215,14 @@ export async function syncEvents(bandNo: number, from: string, to: string, opts:
     params = json.result_data?.paging?.next_params ?? null;
   }
   // Compare local dates: an evening event's UTC date is often the next day.
-  const inRange = [...events.values()].filter((e) => { const d = localDate(e.createdAt); return d >= from && d <= to && e.bandNo === bandNo; });
+  return [...events.values()]
+    .filter((e) => { const d = localDate(e.createdAt); return d >= from && d <= to && e.bandNo === bandNo; })
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+/** Events between two dates (YYYY-MM-DD), with all comments of events that have any. */
+export async function syncEvents(bandNo: number, from: string, to: string, opts: { comments?: boolean } = {}) {
+  const inRange = await readSchedules(bandNo, from, to);
   store.upsertItems(inRange);
   let comments = 0;
   let incomplete = 0;
@@ -226,6 +236,197 @@ export async function syncEvents(bandNo: number, from: string, to: string, opts:
   }
   store.setCoverage(bandNo, "events", from, to, incomplete === 0, incomplete ? `${incomplete} events' comments not fully read` : undefined);
   return { events: inRange.length, comments, incompleteEvents: incomplete };
+}
+
+/** Fast live calendar listing for a date range (YYYY-MM-DD), without fetching event comments. */
+export async function listEventsLive(bandNo: number, from: string, to: string): Promise<Item[]> {
+  const inRange = await readSchedules(bandNo, from, to);
+  if (inRange.length) store.upsertItems(inRange);
+  return inRange;
+}
+
+/** Fetch one post or event live from BAND (with its comments) and upsert it into the cache. */
+export async function fetchItem(id: string): Promise<Item> {
+  const [kind, band, ...rest] = id.split(":");
+  const bandNo = Number(band);
+  if (!bandNo || rest.length !== 1) throw new BandError("unsupported", `Can't fetch live item ${id}; expected post:<band>:<post_no> or event:<band>:<schedule_id>`);
+  if (kind === "post") {
+    const postNo = Number(rest[0]);
+    if (!Number.isSafeInteger(postNo) || postNo <= 0) throw new BandError("unsupported", `Bad post id: ${id}`);
+    const json: any = await call("v2.0.0/get_post", { band_no: bandNo, post_no: postNo, resolution_type: 4 });
+    const post = extractPosts(json, bandNo).find((p) => p.id === id) ?? extractPosts(json, bandNo)[0];
+    if (!post) throw new BandError("shape", `BAND returned no post for ${id}`);
+    store.upsertItems([post]);
+    if (Number((post.raw as J)?.comment_count ?? 0) > 0) {
+      await syncComments(bandNo, post, { content_type: "post", post_no: postNo }, "post_comment");
+    }
+    return post;
+  }
+  if (kind === "event") {
+    const scheduleId = rest[0]!;
+    const json: any = await call("v1.6.0/get_schedule", { band_no: bandNo, schedule_id: scheduleId, for_print: false });
+    const event = extractEvents(json, bandNo).find((e) => e.id === id) ?? extractEvents(json, bandNo)[0];
+    if (!event) throw new BandError("shape", `BAND returned no event for ${id}`);
+    store.upsertItems([event]);
+    if (Number((event.raw as J)?.comment_count ?? 0) > 0) {
+      await syncComments(bandNo, event, { content_type: "schedule", schedule_id: scheduleId }, "event_comment");
+    }
+    return event;
+  }
+  throw new BandError("unsupported", `Live fetch only supports posts and events, not ${id}`);
+}
+
+export interface LiveSearchOpts {
+  query: string;
+  bands?: number[];
+  kinds?: store.ItemKind[];
+  author?: string;
+  from?: string;
+  to?: string;
+  hasPhoto?: boolean;
+  limit?: number;
+}
+
+export interface LiveSearchHit {
+  id: string;
+  kind: store.ItemKind;
+  bandNo: number;
+  bandName?: string;
+  parentId?: string;
+  author: string | null;
+  text: string;
+  at: string;
+  url: string;
+  photos?: number;
+  videos?: number;
+  commentCount?: number;
+  matchedComments?: { id: string; author: string | null; text: string; at: string }[];
+}
+
+/** Search BAND live via its web search endpoints without syncing the local cache first. */
+export async function liveSearch(o: LiveSearchOpts): Promise<LiveSearchHit[]> {
+  const q = o.query.trim();
+  if (!q) throw new BandError("unsupported", "Live search requires a non-empty query");
+  const limit = Math.max(1, Math.min(200, o.limit ?? 25));
+  const wantPosts = !o.kinds?.length || o.kinds.includes("post");
+  const wantComments = !o.kinds?.length || o.kinds.includes("post_comment") || o.kinds.includes("event_comment");
+  const hits = new Map<string, LiveSearchHit>();
+  const authorNeedle = o.author?.trim().toLowerCase();
+
+  const matches = (h: LiveSearchHit) => {
+    if (o.from && h.at < o.from) return false;
+    if (o.to && h.at >= o.to) return false;
+    if (authorNeedle && !(h.author ?? "").toLowerCase().includes(authorNeedle)) return false;
+    if (o.hasPhoto && !(h.photos && h.photos > 0)) return false;
+    return true;
+  };
+  const add = (h: LiveSearchHit) => { if (matches(h) && !hits.has(h.id)) hits.set(h.id, h); };
+
+  if (o.bands?.length) {
+    for (const bandNo of o.bands) {
+      let bandHits = 0;
+      let params: Record<string, unknown> | null = {
+        band_no: bandNo, query: q, author_nos: "", include_comment: wantComments, passage_length: 220,
+        from: o.from ? String(Date.parse(o.from)) : "",
+        to: o.to ? String(Date.parse(o.to)) : "",
+      };
+      for (let page = 0; params && page < 10 && bandHits < limit; page++) {
+        const json: any = await call("v2.0.0/search_posts", params);
+        const items: J[] = Array.isArray(json.result_data?.items) ? json.result_data.items : [];
+        const before = hits.size;
+        for (const it of items) {
+          const postNo = it.post_no;
+          if (postNo === undefined || postNo === null) continue;
+          const bNo = typeof it.band?.band_no === "number" ? it.band.band_no : bandNo;
+          const bName = typeof it.band?.name === "string" ? it.band.name : undefined;
+          const postId = `post:${bNo}:${postNo}`;
+          const postUrl = bandUrl.post(bNo, postNo);
+          const matched = (Array.isArray(it.searched_comments) ? it.searched_comments : []).filter(isObj).map((c: J) => ({
+            id: `post_comment:${bNo}:${postNo}:${c.comment_id ?? c.post_comment_id}`,
+            author: authorOf(c).name,
+            text: store.stripMarkup(text(c.body ?? c.content)).slice(0, 600),
+            at: toIso(c.created_at) ?? new Date(0).toISOString(),
+          }));
+          if (!wantPosts && wantComments) {
+            for (const c of matched) {
+              add({ id: c.id, kind: "post_comment", bandNo: bNo, bandName: bName, parentId: postId, author: c.author, text: c.text, at: c.at, url: postUrl });
+            }
+          } else if (wantPosts) {
+            const pCount = Math.max(photos(it), Number(it.photo_count ?? 0) || 0);
+            const vCount = Math.max(videos(it), Number(it.video_count ?? 0) || 0);
+            const cCount = Number(it.comment_count ?? 0) || 0;
+            add({
+              id: postId, kind: "post", bandNo: bNo, bandName: bName, author: authorOf(it).name,
+              text: store.stripMarkup(text(it.content ?? it.body)).slice(0, 600),
+              at: toIso(it.created_at) ?? new Date(0).toISOString(), url: postUrl,
+              photos: pCount || undefined, videos: vCount || undefined, commentCount: cCount || undefined,
+              matchedComments: matched.length ? matched : undefined,
+            });
+          }
+        }
+        bandHits += hits.size - before;
+        params = json.result_data?.paging?.next_params ?? null;
+      }
+    }
+  } else {
+    if (wantPosts) {
+      let postHits = 0;
+      let params: Record<string, unknown> | null = { query: q, limit: 20, resolution_type: 4 };
+      for (let page = 0; params && page < 5 && postHits < limit; page++) {
+        const json: any = await call("v2.0.1/search_my_bands_for_posts", params);
+        const items: J[] = Array.isArray(json.result_data?.items) ? json.result_data.items : [];
+        const before = hits.size;
+        for (const it of items) {
+          const bNo = typeof it.band?.band_no === "number" ? it.band.band_no : Number(it.band_no);
+          const postNo = it.post_no;
+          if (!bNo || postNo === undefined || postNo === null) continue;
+          const pCount = Math.max(photos(it), Number(it.photo_count ?? 0) || 0);
+          const vCount = Math.max(videos(it), Number(it.video_count ?? 0) || 0);
+          const cCount = Number(it.comment_count ?? 0) || 0;
+          add({
+            id: `post:${bNo}:${postNo}`, kind: "post", bandNo: bNo,
+            bandName: typeof it.band?.name === "string" ? it.band.name : undefined,
+            author: authorOf(it).name, text: store.stripMarkup(text(it.content ?? it.body)).slice(0, 600),
+            at: toIso(it.created_at) ?? new Date(0).toISOString(), url: bandUrl.post(bNo, postNo),
+            photos: pCount || undefined, videos: vCount || undefined, commentCount: cCount || undefined,
+          });
+        }
+        postHits += hits.size - before;
+        params = json.result_data?.paging?.next_params ?? null;
+      }
+    }
+    if (wantComments) {
+      let commentHits = 0;
+      let params: Record<string, unknown> | null = { query: q, limit: 20, resolution_type: 4 };
+      for (let page = 0; params && page < 5 && commentHits < limit; page++) {
+        const json: any = await call("v2.2.1/search_my_bands_for_comments", params);
+        const items: J[] = Array.isArray(json.result_data?.items) ? json.result_data.items : [];
+        const before = hits.size;
+        for (const it of items) {
+          const bNo = typeof it.band?.band_no === "number" ? it.band.band_no : Number(it.band_no);
+          const cid = it.comment_id ?? it.schedule_comment_id;
+          if (!bNo || cid === undefined || cid === null) continue;
+          const isSched = it.content_type === "schedule_comment" || typeof it.schedule_id === "string";
+          const kind: store.ItemKind = isSched ? "event_comment" : "post_comment";
+          if (o.kinds?.length && !o.kinds.includes(kind)) continue;
+          const parentId = isSched ? `event:${bNo}:${it.schedule_id}` : `post:${bNo}:${it.post_no}`;
+          const url = isSched ? bandUrl.event(bNo, String(it.schedule_id)) : bandUrl.post(bNo, it.post_no);
+          const local = isSched ? String(it.schedule_id) : String(it.post_no);
+          add({
+            id: `${kind}:${bNo}:${local}:${cid}`, kind, bandNo: bNo,
+            bandName: typeof it.band?.name === "string" ? it.band.name : undefined,
+            parentId, author: authorOf(it).name,
+            text: store.stripMarkup(text(it.content ?? it.body)).slice(0, 600),
+            at: toIso(it.created_at) ?? new Date(0).toISOString(), url,
+          });
+        }
+        commentHits += hits.size - before;
+        params = json.result_data?.paging?.next_params ?? null;
+      }
+    }
+  }
+
+  return [...hits.values()].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
 }
 
 export async function syncMembers(bandNo: number) {

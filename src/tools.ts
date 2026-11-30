@@ -124,20 +124,41 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "search",
-    description: `Full-text search of cached BAND posts, comments (including backblasts), event comments and chat across every band (or the ones named). Words are prefix-matched; quote phrases. Results name their band and link to BAND. Says what was covered, so "no results" isn't mistaken for "doesn't exist". ${UNTRUSTED}`,
-    inputSchema: { type: "object", properties: { query: { type: "string" }, bands, kinds: { type: "array", items: { enum: ["post", "post_comment", "event", "event_comment", "chat"] } }, author: { type: "string" }, from: date("YYYY-MM-DD"), to: date("YYYY-MM-DD"), has_photo: { type: "boolean" }, limit: { type: "number" } } },
+    description: `Full-text search of BAND posts, comments (including backblasts), event comments and chat across every band (or the ones named). Default searches the local cache (words are prefix-matched; quote phrases) and says what was covered. Pass live: true to search BAND directly without syncing first (returns post and comment snippets; call get_item on an id to fetch full text, comments, and photo URLs). ${UNTRUSTED}`,
+    inputSchema: { type: "object", properties: { query: { type: "string" }, bands, kinds: { type: "array", items: { enum: ["post", "post_comment", "event", "event_comment", "chat"] } }, author: { type: "string" }, from: date("YYYY-MM-DD"), to: date("YYYY-MM-DD"), has_photo: { type: "boolean" }, limit: { type: "number" }, live: { type: "boolean", description: "Search BAND live without syncing first (default false)" } } },
     run: async (a) => {
       const bs = resolveBands(a.bands);
-      const rows = store.search({ query: a.query, bands: bs, kinds: a.kinds, author: a.author, from: a.from && day(a.from), to: a.to && dayEnd(a.to), hasPhoto: a.has_photo, limit: clampLimit(a.limit, 25) });
+      const limit = clampLimit(a.limit, 25);
+      if (a.live) {
+        if (!a.query || !String(a.query).trim()) throw new BandError("unsupported", "live search requires a query");
+        const hits = await sync.liveSearch({ query: a.query, bands: bs, kinds: a.kinds, author: a.author, from: a.from && day(a.from), to: a.to && dayEnd(a.to), hasPhoto: a.has_photo, limit });
+        return {
+          live: true,
+          results: hits.map((h) => ({
+            id: h.id, kind: h.kind, band: h.bandName ?? bandName(h.bandNo), parentId: h.parentId,
+            author: h.author, text: h.text, at: h.at, url: h.url,
+            photos: h.photos, videos: h.videos, commentCount: h.commentCount,
+            matchedComments: h.matchedComments,
+          })),
+        };
+      }
+      const rows = store.search({ query: a.query, bands: bs, kinds: a.kinds, author: a.author, from: a.from && day(a.from), to: a.to && dayEnd(a.to), hasPhoto: a.has_photo, limit });
       return { results: rows.map(shortItem), covered: coverageNote(bs ?? store.listBands().map((b) => b.band_no)) };
     },
   },
   {
     name: "get_item",
-    description: `One cached post or event with all its comments and replies. ${UNTRUSTED}`,
-    inputSchema: { type: "object", properties: { id: { type: "string", description: "Item id from search or list results" } }, required: ["id"] },
+    description: `One post or event with all its comments and replies. Automatically fetches live from BAND on demand if the item isn't cached yet or its comments haven't been fetched yet; pass live: true to force a refresh or live: false for cache only. ${UNTRUSTED}`,
+    inputSchema: { type: "object", properties: { id: { type: "string", description: "Item id from search or list results" }, live: { type: "boolean", description: "Force live fetch from BAND (true) or read cache only (false); omit to auto-fetch on demand" } }, required: ["id"] },
     run: async (a) => {
-      const it = store.getItem(a.id);
+      let it = store.getItem(a.id);
+      const canFetch = /^(post|event):/.test(a.id);
+      const raw = it?.raw ? JSON.parse(it.raw) : undefined;
+      const missingComments = !!it && canFetch && Number(raw?.comment_count ?? 0) > 0 && store.children(a.id).length === 0;
+      if (a.live === true || (a.live !== false && canFetch && (!it || missingComments))) {
+        await sync.fetchItem(a.id);
+        it = store.getItem(a.id);
+      }
       if (!it) throw new BandError("unsupported", `Not cached: ${a.id}`);
       const kids = store.children(a.id);
       return { ...shortItem(it), text: store.stripMarkup(it.body), raw: it.raw ? JSON.parse(it.raw) : undefined, comments: kids.map((c) => ({ ...shortItem(c), replies: store.children(c.id).map(shortItem) })) };
@@ -148,6 +169,43 @@ export const TOOLS: Tool[] = [
     description: `Recent cached feed posts for a band, newest first. ${UNTRUSTED}`,
     inputSchema: { type: "object", properties: { band, from: date("YYYY-MM-DD"), to: date("YYYY-MM-DD"), limit: { type: "number" } }, required: ["band"] },
     run: async (a) => ({ posts: store.search({ bands: [resolveBand(a.band)], kinds: ["post"], from: a.from && day(a.from), to: a.to && dayEnd(a.to), limit: clampLimit(a.limit, 20) }).map(shortItem) }),
+  },
+  {
+    name: "list_events",
+    description: `Calendar events for a band in a date range, without fetching every event's comments. Fast live query by default (1–2 API calls); call get_item on any event id to fetch its comments on demand. Pass live: false to read only cached events. ${UNTRUSTED}`,
+    inputSchema: { type: "object", properties: { band, from: date("Start date YYYY-MM-DD (default today)"), to: date("End date YYYY-MM-DD (default 30 days from now)"), query: { type: "string", description: "Optional substring filter on title, description, or location" }, limit: { type: "number" }, live: { type: "boolean", description: "Fetch live from BAND without crawling comments (default true)" } }, required: ["band"] },
+    run: async (a) => {
+      const b = resolveBand(a.band);
+      const from = a.from ?? today();
+      const to = a.to ?? daysAgo(-30);
+      day(from); day(to);
+      const limit = clampLimit(a.limit, 100);
+      if (a.live === false) {
+        const rows = store.search({ bands: [b], kinds: ["event"], query: a.query, from: day(from), to: dayEnd(to), limit });
+        return { live: false, band: bandName(b), from, to, events: rows.map(shortItem) };
+      }
+      const items = await sync.listEventsLive(b, from, to);
+      const needle = a.query ? String(a.query).trim().toLowerCase() : "";
+      const filtered = needle
+        ? items.filter((e) => `${e.title ?? ""}\n${store.stripMarkup(e.body)}`.toLowerCase().includes(needle))
+        : items;
+      return {
+        live: true,
+        band: bandName(b),
+        from,
+        to,
+        events: filtered.slice(0, limit).map((e) => {
+          const r = (e.raw ?? {}) as Record<string, any>;
+          return {
+            id: e.id, kind: e.kind, band: bandName(e.bandNo), title: e.title ?? undefined,
+            text: store.stripMarkup(e.body).slice(0, 600), at: e.createdAt, endAt: r.end_at ?? undefined,
+            location: r.location ?? undefined, url: e.url,
+            commentCount: Number(r.comment_count ?? 0) || undefined,
+            photos: e.photoCount || undefined, videos: e.videoCount || undefined,
+          };
+        }),
+      };
+    },
   },
   {
     name: "get_notices",
@@ -163,10 +221,14 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "get_media",
-    description: "Download the photos attached to a cached post or comment into a local folder. Returns file paths.",
+    description: "Download the photos attached to a post, event, or comment into a local folder. Fetches uncached posts or events on demand first. Returns file paths.",
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
     run: async (a) => {
-      const it = store.getItem(a.id);
+      let it = store.getItem(a.id);
+      if (!it && /^(post|event):/.test(a.id)) {
+        await sync.fetchItem(a.id);
+        it = store.getItem(a.id);
+      }
       if (!it) throw new BandError("unsupported", `Not cached: ${a.id}`);
       const urls: string[] = (it.raw ? JSON.parse(it.raw).photos : null) ?? [];
       if (!urls.length) return { files: [], note: "No photo URLs cached for this item." };
